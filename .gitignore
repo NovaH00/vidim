@@ -1,4 +1,4 @@
 /target
 .cache/
-.media-cli-cache/
+.vidim-cache/
 *.mp4

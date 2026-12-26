@@ -14,7 +14,7 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
-use media_cli::{
+use vidim::{
     EditKind, EditOp, ExportProgress, SourceProxy, StagedVideo, Stream, TimeRange, Timeline, Video,
 };
 
@@ -2008,9 +2008,8 @@ fn main() -> Result<()> {
         .nth(2)
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(720);
-    let cache_dir = PathBuf::from(
-        std::env::var("MEDIA_CLI_CACHE").unwrap_or_else(|_| ".media-cli-cache".to_string()),
-    );
+    let cache_dir =
+        PathBuf::from(std::env::var("VIDIM_CACHE").unwrap_or_else(|_| ".vidim-cache".to_string()));
 
     let video = Video::new(&video_path).with_context(|| format!("failed to probe {video_path}"))?;
     let source_duration = video
