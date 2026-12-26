@@ -14,10 +14,48 @@ use crossterm::event::{
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
-use media_cli::{EditKind, EditOp, SourceProxy, StagedVideo, Stream, TimeRange, Timeline, Video};
+use media_cli::{
+    EditKind, EditOp, ExportProgress, SourceProxy, StagedVideo, Stream, TimeRange, Timeline, Video,
+};
 
 const TIMELINE_ROWS: u16 = 11;
 const MAX_OP_ROWS: usize = 10;
+
+const HELP_LINES: &[&str] = &[
+    "Navigation",
+    "  h / l      prev / next frame",
+    "  [N]h / [N]l jump -/+ N frames",
+    "  b / e      back / forward 1 second",
+    "  [N]b / [N]e jump -/+ N seconds",
+    "  gh / gl    prev / next boundary",
+    "  j / k      select next / prev op row (scrolls)",
+    "",
+    "Selection & editing",
+    "  v          set anchor / enter edit mode",
+    "  dd         delete selected operation row",
+    "  u          undo last applied edit",
+    "  Esc        cancel selection",
+    "",
+    "Edit commands (edit mode)",
+    "  :cut",
+    "  :speed <factor>",
+    "  :volume <gain_db>",
+    "  :crop <x> <y> <width> <height>",
+    "  :resize <height>          (width from aspect)",
+    "  :resize <width> <height>",
+    "",
+    "Playback",
+    "  Enter      play / stop preview",
+    "",
+    "Commands",
+    "  :12 / :300        jump to seconds",
+    "  :mm:ss            jump minutes:seconds",
+    "  :hh:mm:ss         jump hours:minutes:seconds",
+    "  :w <file>         export edited video",
+    "  :wq <file>        export and quit",
+    "  :help             show this help",
+    "  :q                quit",
+];
 const PLAY_FPS: f64 = 15.0;
 
 struct TerminalGuard;
@@ -97,12 +135,19 @@ struct App {
     prompt: Option<String>,
     pending_g: bool,
     pending_d: bool,
+    count_buffer: String,
     status: String,
     cache_key: Option<(Duration, usize, u32, u32)>,
     cache_png: Vec<u8>,
     undo_stack: Vec<StagedVideo>,
     timeline_scroll: usize,
-    selected_group: Option<usize>,
+    selected_op: Option<usize>,
+    export_request: Option<(String, bool)>,
+    exporting: bool,
+    export_path: Option<String>,
+    export_message: Option<String>,
+    help_open: bool,
+    help_scroll: usize,
     cell_width: u32,
     cell_height: u32,
     should_quit: bool,
@@ -131,16 +176,33 @@ impl App {
             prompt: None,
             pending_g: false,
             pending_d: false,
+            count_buffer: String::new(),
             status: String::new(),
             cache_key: None,
             cache_png: Vec::new(),
             undo_stack: Vec::new(),
             timeline_scroll: 0,
-            selected_group: None,
+            selected_op: None,
+            export_request: None,
+            exporting: false,
+            export_path: None,
+            export_message: None,
+            help_open: false,
+            help_scroll: 0,
             cell_width: cell_width.max(1),
             cell_height: cell_height.max(1),
             should_quit: false,
         }
+    }
+
+    fn consume_count(&mut self) -> u64 {
+        let count = if self.count_buffer.is_empty() {
+            1
+        } else {
+            self.count_buffer.parse::<u64>().unwrap_or(1).max(1)
+        };
+        self.count_buffer.clear();
+        count
     }
 
     fn set_cursor_secs(&mut self, secs: f64) {
@@ -229,7 +291,7 @@ impl App {
                 self.anchor = None;
                 self.cache_key = None;
                 self.timeline_scroll = self.max_timeline_scroll();
-                self.selected_group = None;
+                self.selected_op = None;
                 self.status = format!(
                     "Applied {} [{} .. {}]",
                     label,
@@ -243,14 +305,14 @@ impl App {
         }
     }
 
-    fn select_relative_group(&mut self, delta: isize) {
-        let count = self.timeline_groups().len();
+    fn select_relative_op(&mut self, delta: isize) {
+        let count = self.staged.ops().len();
         if count == 0 {
-            self.selected_group = None;
+            self.selected_op = None;
             self.status = "No operations to select".into();
             return;
         }
-        let next = match self.selected_group {
+        let next = match self.selected_op {
             Some(index) => (index as isize + delta).clamp(0, count as isize - 1) as usize,
             None => {
                 if delta >= 0 {
@@ -260,7 +322,7 @@ impl App {
                 }
             }
         };
-        self.selected_group = Some(next);
+        self.selected_op = Some(next);
         if next < self.timeline_scroll {
             self.timeline_scroll = next;
         } else if next >= self.timeline_scroll + MAX_OP_ROWS {
@@ -269,32 +331,30 @@ impl App {
         self.status.clear();
     }
 
-    fn select_group_at(&mut self, index: usize) {
-        let count = self.timeline_groups().len();
+    fn select_op_at(&mut self, index: usize) {
+        let count = self.staged.ops().len();
         if index < count {
-            self.selected_group = Some(index);
+            self.selected_op = Some(index);
             self.status.clear();
         }
     }
 
-    fn delete_selected_group(&mut self) {
-        let groups = self.timeline_groups();
-        let Some(index) = self.selected_group else {
-            self.status = "No operation selected (Up/Down or click row)".into();
+    fn delete_selected_op(&mut self) {
+        let ops = self.staged.ops().to_vec();
+        let Some(index) = self.selected_op else {
+            self.status = "No operation selected (j/k or click row)".into();
             return;
         };
-        let Some((kind, _)) = groups.get(index) else {
-            self.selected_group = None;
+        let Some(op) = ops.get(index) else {
+            self.selected_op = None;
             return;
         };
-        let kind_to_delete = (*kind).clone();
-        let label = operation_label(&kind_to_delete);
+        let label = operation_label(&op.kind);
         let previous = self.staged.clone();
         let source = self.staged.source().clone();
-        let ops = self.staged.ops().to_vec();
         let mut rebuilt = StagedVideo::new(source);
-        for op in ops {
-            if op.kind == kind_to_delete {
+        for (op_index, op) in ops.into_iter().enumerate() {
+            if op_index == index {
                 continue;
             }
             match rebuilt.with_op(op) {
@@ -307,10 +367,10 @@ impl App {
         }
         self.undo_stack.push(previous);
         self.staged = rebuilt;
-        self.selected_group = None;
+        self.selected_op = None;
         self.cache_key = None;
         self.timeline_scroll = self.timeline_scroll.min(self.max_timeline_scroll());
-        self.status = format!("Deleted {label} operation row");
+        self.status = format!("Deleted {label} operation");
     }
 
     fn undo(&mut self) {
@@ -320,7 +380,7 @@ impl App {
                 self.anchor = None;
                 self.cache_key = None;
                 self.timeline_scroll = self.timeline_scroll.min(self.max_timeline_scroll());
-                self.selected_group = None;
+                self.selected_op = None;
                 self.status = "Undid last edit".into();
             }
             None => {
@@ -329,20 +389,8 @@ impl App {
         }
     }
 
-    fn timeline_groups(&self) -> Vec<(&EditKind, Vec<TimeRange>)> {
-        let mut groups: Vec<(&EditKind, Vec<TimeRange>)> = Vec::new();
-        for op in self.staged.ops() {
-            if let Some(group) = groups.iter_mut().find(|group| group.0 == &op.kind) {
-                group.1.push(op.range);
-            } else {
-                groups.push((&op.kind, vec![op.range]));
-            }
-        }
-        groups
-    }
-
     fn max_timeline_scroll(&self) -> usize {
-        self.timeline_groups().len().saturating_sub(MAX_OP_ROWS)
+        self.staged.ops().len().saturating_sub(MAX_OP_ROWS)
     }
 
     fn execute_command(&mut self, input: String) {
@@ -351,10 +399,30 @@ impl App {
             self.status.clear();
             return;
         }
+        if let Some(parsed) = parse_time_jump(trimmed) {
+            match parsed {
+                Ok(position) => {
+                    self.cursor = position.min(self.source_duration);
+                    self.status.clear();
+                }
+                Err(msg) => {
+                    self.status = msg;
+                }
+            }
+            return;
+        }
+
+        if trimmed.eq_ignore_ascii_case("help") {
+            self.help_open = true;
+            self.help_scroll = 0;
+            self.status.clear();
+            return;
+        }
+
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
 
         if self.anchor.is_some() {
-            match parse_edit_kind(&parts) {
+            match parse_edit_kind(&parts, self.source_width, self.source_height) {
                 Ok(kind) => self.apply_edit(kind),
                 Err(msg) => self.status = msg,
             }
@@ -370,25 +438,30 @@ impl App {
                     self.status = "Usage: :w <file>".into();
                     return;
                 }
-                let path = parts[1..].join(" ");
-                match self.staged.export(&path) {
-                    Ok(()) => self.status = format!("Exported to {path}"),
-                    Err(err) => self.status = format!("Export failed: {err}"),
+                if self.exporting {
+                    self.status = "Export already in progress".into();
+                    return;
                 }
+                let path = parts[1..].join(" ");
+                self.export_path = Some(path.clone());
+                self.export_message = Some(format!("Exporting {path}: starting..."));
+                self.export_request = Some((path, false));
+                self.exporting = true;
             }
             "wq" => {
                 if parts.len() < 2 {
                     self.status = "Usage: :wq <file>".into();
                     return;
                 }
-                let path = parts[1..].join(" ");
-                match self.staged.export(&path) {
-                    Ok(()) => {
-                        self.status = format!("Exported to {path}");
-                        self.should_quit = true;
-                    }
-                    Err(err) => self.status = format!("Export failed: {err}"),
+                if self.exporting {
+                    self.status = "Export already in progress".into();
+                    return;
                 }
+                let path = parts[1..].join(" ");
+                self.export_path = Some(path.clone());
+                self.export_message = Some(format!("Exporting {path}: starting..."));
+                self.export_request = Some((path, true));
+                self.exporting = true;
             }
             "help" => {
                 self.status =
@@ -410,6 +483,10 @@ impl App {
         {
             self.should_quit = true;
             return Ok(KeyOutcome { redraw: true });
+        }
+
+        if self.exporting {
+            return Ok(KeyOutcome { redraw: false });
         }
 
         if let Some(mut prompt) = self.prompt.take() {
@@ -435,10 +512,32 @@ impl App {
             return Ok(KeyOutcome { redraw: true });
         }
 
+        if self.help_open {
+            self.count_buffer.clear();
+            let (_cols, rows) = terminal::size()?;
+            let visible = rows.saturating_sub(1).max(1) as usize;
+            let max_scroll = HELP_LINES.len().saturating_sub(visible);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.help_open = false;
+                    self.status.clear();
+                }
+                KeyCode::Char('j') => {
+                    self.help_scroll = (self.help_scroll + 1).min(max_scroll);
+                }
+                KeyCode::Char('k') => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                }
+                _ => {}
+            }
+            return Ok(KeyOutcome { redraw: true });
+        }
+
         if self.pending_d {
             self.pending_d = false;
+            self.count_buffer.clear();
             if key.code == KeyCode::Char('d') {
-                self.delete_selected_group();
+                self.delete_selected_op();
             } else {
                 self.status.clear();
             }
@@ -447,6 +546,7 @@ impl App {
 
         if self.pending_g {
             self.pending_g = false;
+            self.count_buffer.clear();
             match key.code {
                 KeyCode::Char('h') => self.jump_previous_boundary(),
                 KeyCode::Char('l') => self.jump_next_boundary(),
@@ -455,15 +555,42 @@ impl App {
             return Ok(KeyOutcome { redraw: true });
         }
 
+        if let KeyCode::Char(c) = key.code {
+            if c.is_ascii_digit() {
+                if self.count_buffer.len() < 9 {
+                    self.count_buffer.push(c);
+                }
+                self.status.clear();
+                return Ok(KeyOutcome { redraw: true });
+            }
+        }
+        let had_count = !self.count_buffer.is_empty();
+        let is_count_motion = matches!(key.code, KeyCode::Char('h' | 'l' | 'b' | 'e'));
+        if had_count && !is_count_motion {
+            self.count_buffer.clear();
+        }
+
         let mut outcome = KeyOutcome { redraw: true };
         match key.code {
             KeyCode::Char('g') => {
                 self.pending_g = true;
             }
-            KeyCode::Char('h') => self.step_frames(-1),
-            KeyCode::Char('l') => self.step_frames(1),
-            KeyCode::Char('b') => self.step_seconds(-1.0),
-            KeyCode::Char('e') => self.step_seconds(1.0),
+            KeyCode::Char('h') => {
+                let count = self.consume_count();
+                self.step_frames(-(count as i64));
+            }
+            KeyCode::Char('l') => {
+                let count = self.consume_count();
+                self.step_frames(count as i64);
+            }
+            KeyCode::Char('b') => {
+                let count = self.consume_count();
+                self.step_seconds(-(count as f64));
+            }
+            KeyCode::Char('e') => {
+                let count = self.consume_count();
+                self.step_seconds(count as f64);
+            }
             KeyCode::Char(':') => {
                 self.prompt = Some(String::new());
                 self.status.clear();
@@ -483,10 +610,10 @@ impl App {
                 self.undo();
             }
             KeyCode::Char('j') => {
-                self.select_relative_group(1);
+                self.select_relative_op(1);
             }
             KeyCode::Char('k') => {
-                self.select_relative_group(-1);
+                self.select_relative_op(-1);
             }
             KeyCode::Char('q') if self.anchor.is_none() => {
                 self.should_quit = true;
@@ -500,7 +627,7 @@ impl App {
                 self.status = "Selection cancelled".into();
             }
             _ => {
-                outcome.redraw = false;
+                outcome.redraw = had_count;
             }
         }
         Ok(outcome)
@@ -556,6 +683,39 @@ impl App {
         send_image: bool,
     ) -> Result<()> {
         let (cols, rows) = terminal::size()?;
+        if self.help_open {
+            let cols = cols.max(1);
+            let rows = rows.max(1);
+            let visible = rows.saturating_sub(1).max(1) as usize;
+            let max_scroll = HELP_LINES.len().saturating_sub(visible);
+            let scroll = self.help_scroll.min(max_scroll);
+            let last = (scroll + visible).min(HELP_LINES.len());
+            let header = if max_scroll > 0 {
+                format!(
+                    "HELP {}-{}/{} (j/k scroll, Esc/q close)",
+                    scroll + 1,
+                    last,
+                    HELP_LINES.len()
+                )
+            } else {
+                "HELP (Esc/q close)".to_string()
+            };
+            let mut buffer = String::new();
+            buffer.push_str("\x1b[2J");
+            buffer.push_str(&format!(
+                "\x1b[1;1H\x1b[2K{}",
+                section_header(&header, cols as usize)
+            ));
+            for (index, line) in HELP_LINES.iter().skip(scroll).take(visible).enumerate() {
+                let row = index as u16 + 2;
+                let padded = pad_line(line, cols as usize);
+                buffer.push_str(&format!("\x1b[{row};1H\x1b[2K{padded}"));
+            }
+            buffer.push_str("\x1b[0m");
+            out.write_all(buffer.as_bytes())?;
+            out.flush()?;
+            return Ok(());
+        }
         let layout = terminal_layout(cols, rows);
         let cols = layout.cols;
         let inner_cols = layout.inner_cols as usize;
@@ -564,6 +724,8 @@ impl App {
 
         let mode = if playing {
             "PLAY"
+        } else if self.help_open {
+            "HELP"
         } else if self.prompt.is_some() {
             "COMMAND"
         } else if self.anchor.is_some() {
@@ -573,13 +735,7 @@ impl App {
         };
 
         let info_width = layout.info_width as usize;
-        let info_lines = self.info_panel_lines(
-            info_width,
-            layout.top_height as usize,
-            shown_cursor,
-            mode,
-            playing,
-        );
+        let info_lines = self.info_panel_lines(info_width, layout.top_height as usize);
         let timeline_lines = self.timeline_lines(cols as usize, shown_cursor);
 
         let active_colors = self.section_colors(shown_cursor);
@@ -641,21 +797,7 @@ impl App {
         }
 
         // Neovim-style statusline bar above the command/message row.
-        let file_name = self
-            .staged
-            .source()
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "video".to_string());
-        let fps = 1.0 / self.frame_duration.as_secs_f64().max(0.0001);
-        let groups_count = self.timeline_groups().len();
         let mode_field = format!("{mode:<7}");
-        let file_field = file_name;
-        let media_field = format!(
-            "{:>4}x{:<4} {:>5.2}fps",
-            self.source_width, self.source_height, fps
-        );
         let time_raw = format!(
             "{} / {}",
             fmt_time(shown_cursor),
@@ -663,11 +805,6 @@ impl App {
         );
         let time_field: String = time_raw.chars().take(19).collect::<String>();
         let time_field = format!("{time_field:<19}");
-        let frame_field = format!(
-            "Frame:{:>10}",
-            frame_number(shown_cursor, self.frame_duration)
-        );
-        let edits_field = format!("ops {:>3}/{:<3}", self.staged.ops().len(), groups_count);
         let selection_field = self.anchor.map(|anchor| {
             let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
             format!(
@@ -679,13 +816,9 @@ impl App {
             )
         });
         let status_text = if let Some(selection) = selection_field {
-            format!(
-                " {mode_field} \u{2502} {file_field} \u{2502} {media_field} \u{2502} {time_field} \u{2502} {frame_field} \u{2502} {edits_field} \u{2502} {selection}"
-            )
+            format!(" {mode_field} \u{2502} {time_field} \u{2502} {selection}")
         } else {
-            format!(
-                " {mode_field} \u{2502} {file_field} \u{2502} {media_field} \u{2502} {time_field} \u{2502} {frame_field} \u{2502} {edits_field}"
-            )
+            format!(" {mode_field} \u{2502} {time_field}")
         };
         let status_padded = pad_line(&status_text, cols as usize);
         buffer.push_str(&format!(
@@ -695,8 +828,22 @@ impl App {
 
         let bottom_message = if let Some(prompt) = &self.prompt {
             Some(format!(":{prompt}\u{2588}"))
+        } else if let Some(export) = &self.export_message {
+            Some(export.clone())
         } else if let Some(status) = status_override {
             Some(status.to_string())
+        } else if !self.count_buffer.is_empty() {
+            let width = cols as usize;
+            let count_len = self.count_buffer.chars().count();
+            if width > count_len {
+                Some(format!(
+                    "{}{}",
+                    " ".repeat(width - count_len),
+                    self.count_buffer
+                ))
+            } else {
+                Some(self.count_buffer.clone())
+            }
         } else if !self.status.is_empty() {
             Some(self.status.clone())
         } else {
@@ -786,50 +933,74 @@ impl App {
         }
     }
 
-    fn info_panel_lines(
-        &self,
-        width: usize,
-        height: usize,
-        _shown_cursor: Duration,
-        _mode: &str,
-        _playing: bool,
-    ) -> Vec<String> {
+    fn info_panel_lines(&self, width: usize, height: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
+        let source = self.staged.source();
 
-        lines.push(section_header("HELP", width));
-        let help = [
-            "Navigation",
-            "  h / l      prev / next frame",
-            "  b / e      back / forward 1 second",
-            "  gh / gl    prev / next boundary",
-            "  j / k      select next / prev op row (scrolls)",
-            "",
-            "Selection & editing",
-            "  v          set anchor / enter edit mode",
-            "  j / k      select next / prev operation row",
-            "             (auto-scrolls timeline)",
-            "  dd         delete selected operation row",
-            "  u          undo last applied edit",
-            "  Esc        cancel selection",
-            "",
-            "Edit commands (edit mode)",
-            "  :cut",
-            "  :speed <factor>",
-            "  :volume <gain_db>",
-            "  :crop <x> <y> <width> <height>",
-            "  :resize <width> <height>",
-            "",
-            "Playback",
-            "  Enter      play / stop preview",
-            "",
-            "Commands",
-            "  :w <file>   export edited video",
-            "  :wq <file>  export and quit",
-            "  :q          quit",
-        ];
-        for line in help {
-            lines.push(line.to_string());
-        }
+        lines.push(section_header("VIDEO", width));
+        let file_name = source
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video".to_string());
+        lines.push(format!("File: {file_name}"));
+        lines.push(format!(
+            "Format: {}  Size: {}",
+            source.format,
+            format_size(source.bytes)
+        ));
+        let fps = 1.0 / self.frame_duration.as_secs_f64().max(0.0001);
+        let video_codec = source
+            .streams
+            .iter()
+            .find_map(|stream| match stream {
+                Stream::Video { codec, .. } => Some(codec.as_str()),
+                _ => None,
+            })
+            .unwrap_or("none");
+        lines.push(format!(
+            "Video: {}x{} @ {:.2}fps  {}",
+            self.source_width, self.source_height, fps, video_codec
+        ));
+        let audio_codec = source
+            .streams
+            .iter()
+            .find_map(|stream| match stream {
+                Stream::Audio { codec, .. } => Some(codec.as_str()),
+                _ => None,
+            })
+            .unwrap_or("none");
+        lines.push(format!(
+            "Audio: {}  Duration: {}",
+            audio_codec,
+            fmt_time(self.source_duration)
+        ));
+        lines.push(format!(
+            "Bitrate: {}  Proxy: {}x{}",
+            format_bitrate(source.bitrate),
+            self.proxy.width,
+            self.proxy.height
+        ));
+        lines.push(String::new());
+
+        lines.push(section_header("EXPORT", width));
+        let output_duration = self
+            .staged
+            .timeline()
+            .map(|timeline| fmt_time(timeline.duration))
+            .unwrap_or_else(|_| "--:--:--".to_string());
+        lines.push(format!("Output: {output_duration}"));
+        lines.push("Video: libx264  CRF 20  preset medium".to_string());
+        let has_audio = source
+            .streams
+            .iter()
+            .any(|stream| matches!(stream, Stream::Audio { .. }));
+        lines.push(if has_audio {
+            "Audio: AAC 160 kbps".to_string()
+        } else {
+            "Audio: none".to_string()
+        });
+        lines.push(format!("Effects: {} ops", self.staged.ops().len()));
 
         lines.truncate(height);
         while lines.len() < height {
@@ -877,11 +1048,11 @@ impl App {
                 master_colors[col] = Some((255, 210, 80));
             }
         }
-        let groups = self.timeline_groups();
-        let total_groups = groups.len();
-        let (gutter_text, gutter_color) = if total_groups > MAX_OP_ROWS {
+        let ops = self.staged.ops();
+        let total_ops = ops.len();
+        let (gutter_text, gutter_color) = if total_ops > MAX_OP_ROWS {
             let first = self.timeline_scroll + 1;
-            let last = (self.timeline_scroll + MAX_OP_ROWS).min(total_groups);
+            let last = (self.timeline_scroll + MAX_OP_ROWS).min(total_ops);
             let can_scroll_up = self.timeline_scroll > 0;
             let can_scroll_down = self.timeline_scroll < self.max_timeline_scroll();
             let mut arrows = String::new();
@@ -891,7 +1062,7 @@ impl App {
             if can_scroll_down {
                 arrows.push('\u{2193}');
             }
-            let indicator = format!("{arrows} {first}-{last}/{total_groups}");
+            let indicator = format!("{arrows} {first}-{last}/{total_ops}");
             let clipped: String = indicator.chars().take(gutter).collect();
             (clipped, (255, 210, 80))
         } else {
@@ -913,13 +1084,15 @@ impl App {
         );
         lines.push(master_line);
 
-        // One row per unique (kind, parameters) group; scrollable viewport.
+        // One row per operation; scrollable viewport.
         for row in 0..MAX_OP_ROWS {
-            let group_index = self.timeline_scroll + row;
-            let Some((kind, ranges)) = groups.get(group_index) else {
+            let op_index = self.timeline_scroll + row;
+            let Some(op) = ops.get(op_index) else {
                 lines.push(String::new());
                 continue;
             };
+            let kind = &op.kind;
+            let range = op.range;
             let (r, g, b) = self.edit_color(kind);
             let symbol = operation_symbol(kind);
             let token = timeline_token(kind);
@@ -929,7 +1102,7 @@ impl App {
             } else {
                 format!("{base_label} {token}")
             };
-            let selected = self.selected_group == Some(group_index);
+            let selected = self.selected_op == Some(op_index);
             let marker = if selected { '>' } else { ' ' };
             let gutter_clipped: String = format!("{marker}{gutter_label}")
                 .chars()
@@ -950,9 +1123,8 @@ impl App {
                 if col == timeline_width - 1 && duration > 0.0 {
                     time_secs = (duration - 0.001).max(0.0);
                 }
-                let active = ranges.iter().any(|range| {
-                    range.start.as_secs_f64() <= time_secs && time_secs <= range.end.as_secs_f64()
-                });
+                let active =
+                    range.start.as_secs_f64() <= time_secs && time_secs <= range.end.as_secs_f64();
                 if col == cursor_col {
                     chars[col] = '\u{2588}';
                     colors[col] = Some((80, 220, 255));
@@ -1147,6 +1319,34 @@ struct FrameResult {
     result: std::result::Result<Vec<u8>, String>,
 }
 
+enum ExportMessage {
+    Progress(ExportProgress),
+    Done {
+        result: std::result::Result<(), String>,
+        quit_after: bool,
+        path: String,
+    },
+}
+
+fn format_export_progress(path: &str, progress: ExportProgress) -> String {
+    let percent = progress
+        .percent
+        .map(|p| format!("{p:5.1}%"))
+        .unwrap_or_else(|| "  ?  ".to_string());
+    let total = progress
+        .total
+        .map(fmt_time)
+        .unwrap_or_else(|| "--:--:--".to_string());
+    let frame = progress
+        .frame
+        .map(|frame| format!("  frame {frame}"))
+        .unwrap_or_default();
+    format!(
+        "Exporting {path}: {percent}  {} / {total}{frame}",
+        fmt_time(progress.out_time)
+    )
+}
+
 fn frame_worker(rx: mpsc::Receiver<FrameRequest>, tx: mpsc::Sender<FrameResult>) {
     while let Ok(request) = rx.recv() {
         let result = fetch_frame_png(
@@ -1193,6 +1393,31 @@ fn section_header(title: &str, width: usize) -> String {
     }
 }
 
+fn format_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.2} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.2} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_bitrate(bitrate: Option<u64>) -> String {
+    match bitrate {
+        Some(bits) if bits >= 1_000_000 => format!("{:.2} Mbps", bits as f64 / 1_000_000.0),
+        Some(bits) if bits >= 1_000 => format!("{:.1} kbps", bits as f64 / 1_000.0),
+        Some(bits) => format!("{bits} bps"),
+        None => "N/A".to_string(),
+    }
+}
+
 fn kind_slot(kind: &EditKind) -> usize {
     match kind {
         EditKind::Cut => 0,
@@ -1219,15 +1444,6 @@ fn fmt_time(duration: Duration) -> String {
     let minutes = (total_secs % 3600) / 60;
     let seconds = total_secs % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
-}
-
-fn frame_number(cursor: Duration, frame_duration: Duration) -> u64 {
-    let step = frame_duration.as_secs_f64();
-    if step <= 0.0 {
-        0
-    } else {
-        (cursor.as_secs_f64() / step).round() as u64
-    }
 }
 
 fn secs(duration: Duration) -> String {
@@ -1284,7 +1500,41 @@ fn read_png_frames<R: Read>(reader: &mut R, tx: mpsc::SyncSender<Vec<u8>>) {
     }
 }
 
-fn parse_edit_kind(parts: &[&str]) -> Result<EditKind, String> {
+fn parse_time_jump(input: &str) -> Option<Result<Duration, String>> {
+    if input.is_empty() || !input.chars().all(|ch| ch.is_ascii_digit() || ch == ':') {
+        return None;
+    }
+    let parts: Vec<&str> = input.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Some(Err("Invalid time format".into()));
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() {
+            return Some(Err("Invalid time format".into()));
+        }
+        match part.parse::<u64>() {
+            Ok(value) => numbers.push(value),
+            Err(_) => return Some(Err(format!("Invalid time component: {part}"))),
+        }
+    }
+    let seconds = match numbers.as_slice() {
+        [seconds] => *seconds,
+        [minutes, seconds] => minutes.saturating_mul(60).saturating_add(*seconds),
+        [hours, minutes, seconds] => hours
+            .saturating_mul(3600)
+            .saturating_add(minutes.saturating_mul(60))
+            .saturating_add(*seconds),
+        _ => return Some(Err("Invalid time format".into())),
+    };
+    Some(Ok(Duration::from_secs(seconds)))
+}
+
+fn parse_edit_kind(
+    parts: &[&str],
+    source_width: u32,
+    source_height: u32,
+) -> Result<EditKind, String> {
     match parts[0].to_ascii_lowercase().as_str() {
         "cut" | "c" => {
             if parts.len() != 1 {
@@ -1325,14 +1575,20 @@ fn parse_edit_kind(parts: &[&str]) -> Result<EditKind, String> {
                 height,
             })
         }
-        "resize" => {
-            if parts.len() != 3 {
-                return Err("Usage: :resize <width> <height>".into());
+        "resize" => match parts.len() {
+            2 => {
+                let height = parse_u32(parts[1], "height")?;
+                let ratio = source_width as f64 / source_height.max(1) as f64;
+                let width = (((height as f64 * ratio).round() as u32).max(2)) & !1;
+                Ok(EditKind::Resize { width, height })
             }
-            let width = parse_u32(parts[1], "width")?;
-            let height = parse_u32(parts[2], "height")?;
-            Ok(EditKind::Resize { width, height })
-        }
+            3 => {
+                let width = parse_u32(parts[1], "width")?;
+                let height = parse_u32(parts[2], "height")?;
+                Ok(EditKind::Resize { width, height })
+            }
+            _ => Err("Usage: :resize <height> | :resize <width> <height>".into()),
+        },
         other => Err(format!("Unknown edit command: {other}")),
     }
 }
@@ -1804,6 +2060,7 @@ fn main() -> Result<()> {
     let mut send_image = false;
     let mut image_updated = false;
     let mut frame_in_flight = false;
+    let mut export_rx: Option<mpsc::Receiver<ExportMessage>> = None;
     loop {
         while let Ok(result) = result_rx.try_recv() {
             frame_in_flight = false;
@@ -1823,6 +2080,70 @@ fn main() -> Result<()> {
                 }
                 image_updated = true;
                 dirty = true;
+            }
+        }
+
+        if let Some((path, quit_after)) = app.export_request.take() {
+            let staged = app.staged.clone();
+            let (export_tx, export_new_rx) = mpsc::channel::<ExportMessage>();
+            thread::spawn(move || {
+                let worker_path = path.clone();
+                let result = staged
+                    .export_with_progress(&worker_path, |progress| {
+                        let _ = export_tx.send(ExportMessage::Progress(progress));
+                    })
+                    .map_err(|err| err.to_string());
+                let _ = export_tx.send(ExportMessage::Done {
+                    result,
+                    quit_after,
+                    path: worker_path,
+                });
+            });
+            export_rx = Some(export_new_rx);
+        }
+
+        loop {
+            let message = match export_rx.as_ref() {
+                Some(rx) => match rx.try_recv() {
+                    Ok(message) => Some(message),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => {
+                        export_rx = None;
+                        None
+                    }
+                },
+                None => None,
+            };
+            let Some(message) = message else {
+                break;
+            };
+            match message {
+                ExportMessage::Progress(progress) => {
+                    let path = app.export_path.as_deref().unwrap_or("export");
+                    app.export_message = Some(format_export_progress(path, progress));
+                    dirty = true;
+                }
+                ExportMessage::Done {
+                    result,
+                    quit_after,
+                    path,
+                } => {
+                    app.exporting = false;
+                    app.export_message = None;
+                    export_rx = None;
+                    match result {
+                        Ok(()) => {
+                            app.status = format!("Exported to {path}");
+                            if quit_after {
+                                app.should_quit = true;
+                            }
+                        }
+                        Err(err) => {
+                            app.status = format!("Export failed: {err}");
+                        }
+                    }
+                    dirty = true;
+                }
             }
         }
 
@@ -1856,8 +2177,13 @@ fn main() -> Result<()> {
         if event::poll(Duration::from_millis(5))? {
             match event::read()? {
                 Event::Key(key) => {
+                    let was_help = app.help_open;
                     let outcome = app.handle_key(key)?;
-                    if outcome.redraw {
+                    if was_help != app.help_open {
+                        clear_screen = true;
+                        send_image = true;
+                        dirty = true;
+                    } else if outcome.redraw {
                         dirty = true;
                     }
                 }
@@ -1866,18 +2192,20 @@ fn main() -> Result<()> {
                     dirty = true;
                 }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                    let (cols, rows) = terminal::size()?;
-                    let layout = terminal_layout(cols, rows);
-                    let clicked_row = mouse.row + 1;
-                    let first_op_row = layout.timeline_start + 1;
-                    let last_op_row = first_op_row + layout.timeline_rows.saturating_sub(1);
-                    if clicked_row >= first_op_row && clicked_row < last_op_row {
-                        let row_offset = (clicked_row - first_op_row) as usize;
-                        app.select_group_at(app.timeline_scroll + row_offset);
-                    } else if clicked_row == layout.timeline_start {
-                        app.selected_group = None;
+                    if !app.exporting && !app.help_open {
+                        let (cols, rows) = terminal::size()?;
+                        let layout = terminal_layout(cols, rows);
+                        let clicked_row = mouse.row + 1;
+                        let first_op_row = layout.timeline_start + 1;
+                        let last_op_row = first_op_row + layout.timeline_rows.saturating_sub(1);
+                        if clicked_row >= first_op_row && clicked_row < last_op_row {
+                            let row_offset = (clicked_row - first_op_row) as usize;
+                            app.select_op_at(app.timeline_scroll + row_offset);
+                        } else if clicked_row == layout.timeline_start {
+                            app.selected_op = None;
+                        }
+                        dirty = true;
                     }
-                    dirty = true;
                 }
                 _ => {}
             }

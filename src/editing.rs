@@ -1,7 +1,9 @@
 use std::fmt;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -341,6 +343,19 @@ pub struct CompiledEdit {
     pub filtergraph: String,
     /// Expected duration of the resulting video, when known.
     pub output_duration: Option<Duration>,
+}
+
+/// Progress reported while exporting the edited video.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExportProgress {
+    /// Current output timestamp reported by ffmpeg.
+    pub out_time: Duration,
+    /// Total expected output duration, when known.
+    pub total: Option<Duration>,
+    /// Completion percentage, when the total duration is known.
+    pub percent: Option<f64>,
+    /// Current encoded frame number, when reported.
+    pub frame: Option<u64>,
 }
 
 /// A cached low-resolution proxy of the source video for fast previews.
@@ -962,12 +977,39 @@ impl StagedVideo {
 
     /// Export the edited video to `out`.
     pub fn export(&self, out: impl AsRef<Path>) -> anyhow::Result<()> {
-        self.render_to(out.as_ref(), &RenderOptions::default())
+        self.export_with_progress(out, |_| {})
+    }
+
+    /// Export the edited video to `out`, calling `on_progress` as ffmpeg
+    /// reports progress.
+    pub fn export_with_progress<F>(
+        &self,
+        out: impl AsRef<Path>,
+        mut on_progress: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(ExportProgress),
+    {
+        self.render_to_with_progress(
+            out.as_ref(),
+            &RenderOptions::default(),
+            Some(&mut on_progress),
+        )
     }
 
     fn render_to(&self, out: &Path, opts: &RenderOptions) -> anyhow::Result<()> {
+        self.render_to_with_progress(out, opts, None)
+    }
+
+    fn render_to_with_progress(
+        &self,
+        out: &Path,
+        opts: &RenderOptions,
+        mut on_progress: Option<&mut dyn FnMut(ExportProgress)>,
+    ) -> anyhow::Result<()> {
         let compiled = self.compile(opts)?;
         let has_audio = source_has_audio(&self.source);
+        let total = compiled.output_duration;
 
         let mut cmd = Command::new("ffmpeg");
         cmd.arg("-y")
@@ -981,9 +1023,78 @@ impl StagedVideo {
             cmd.arg("-map").arg("[aout]");
         }
         append_encode_args(&mut cmd, opts, has_audio);
-        cmd.arg(out);
+        cmd.arg("-progress")
+            .arg("pipe:1")
+            .arg("-nostats")
+            .arg(out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        run_ffmpeg(cmd, "render")
+        let mut child = cmd
+            .spawn()
+            .with_context(|| "failed to run ffmpeg for render")?;
+        let stderr = child.stderr.take();
+        let stderr_thread = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.read_to_string(&mut text);
+            }
+            text
+        });
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("ffmpeg render produced no stdout pipe"))?;
+        let mut frame: Option<u64> = None;
+        let mut last_out_time = Duration::ZERO;
+        for line in BufReader::new(stdout).lines() {
+            let line = line?;
+            if let Some(value) = line.strip_prefix("frame=") {
+                frame = value.trim().parse().ok();
+            } else if let Some(value) = line
+                .strip_prefix("out_time_us=")
+                .or_else(|| line.strip_prefix("out_time_ms="))
+            {
+                if let Ok(micros) = value.trim().parse::<i64>() {
+                    if micros >= 0 {
+                        last_out_time = Duration::from_micros(micros as u64);
+                        let percent = total.and_then(|total| {
+                            if total.is_zero() {
+                                None
+                            } else {
+                                Some(
+                                    (last_out_time.as_secs_f64() / total.as_secs_f64() * 100.0)
+                                        .clamp(0.0, 100.0),
+                                )
+                            }
+                        });
+                        if let Some(callback) = on_progress.as_deref_mut() {
+                            callback(ExportProgress {
+                                out_time: last_out_time,
+                                total,
+                                percent,
+                                frame,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let status = child.wait()?;
+        let stderr = stderr_thread.join().unwrap_or_default();
+        if !status.success() {
+            bail!("ffmpeg render failed ({}):\n{}", status, stderr.trim());
+        }
+        if let Some(callback) = on_progress.as_deref_mut() {
+            callback(ExportProgress {
+                out_time: total.unwrap_or(last_out_time),
+                total,
+                percent: Some(100.0),
+                frame,
+            });
+        }
+        Ok(())
     }
 
     fn visual_filters_at(&self, at: Duration) -> Vec<String> {
