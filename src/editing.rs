@@ -159,6 +159,18 @@ pub enum EditKind {
     },
 }
 
+impl EditKind {
+    pub fn get_label(&self) -> &'static str {
+        match self {
+            EditKind::Cut => "Cut",
+            EditKind::Resize { .. } => "Resize",
+            EditKind::Crop { .. } => "Crop",
+            EditKind::Speed { .. } => "Speed",
+            EditKind::Volume { .. } => "Volume",
+        }
+    }
+}
+
 fn check_range(range: TimeRange) -> Result<(), EditError> {
     if range.is_empty() {
         return Err(EditError::InvalidRange {

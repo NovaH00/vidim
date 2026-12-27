@@ -56,7 +56,7 @@ const HELP_LINES: &[&str] = &[
     "  :help             show this help",
     "  :q                quit",
 ];
-const PLAY_FPS: f64 = 15.0;
+const PLAY_FPS: f64 = 60.0;
 
 struct TerminalGuard;
 
@@ -221,16 +221,6 @@ impl App {
         self.set_cursor_secs(secs);
     }
 
-    fn effective_state_at(&self, at: Duration) -> Vec<EditKind> {
-        let mut slots: [Option<&EditKind>; 5] = [None; 5];
-        for op in self.staged.ops() {
-            if op.range.start <= at && at < op.range.end {
-                slots[kind_slot(&op.kind)] = Some(&op.kind);
-            }
-        }
-        slots.into_iter().flatten().cloned().collect()
-    }
-
     fn section_boundaries(&self) -> Vec<Duration> {
         let mut candidates = vec![Duration::ZERO, self.source_duration];
         for op in self.staged.ops() {
@@ -240,18 +230,7 @@ impl App {
         candidates.sort();
         candidates.dedup();
 
-        let mut boundaries = Vec::new();
-        for &t in &candidates {
-            if t == Duration::ZERO || t >= self.source_duration {
-                boundaries.push(t);
-                continue;
-            }
-            let before = t.saturating_sub(Duration::from_nanos(1));
-            if self.effective_state_at(before) != self.effective_state_at(t) {
-                boundaries.push(t);
-            }
-        }
-        boundaries
+        candidates
     }
 
     fn jump_previous_boundary(&mut self) {
@@ -282,7 +261,7 @@ impl App {
             self.status = "No selection".into();
             return;
         };
-        let label = kind_label(&kind);
+        let label = kind.get_label();
         let op = EditOp::new(range, kind);
         match self.staged.clone().with_op(op) {
             Ok(staged) => {
@@ -603,9 +582,6 @@ impl App {
                 self.pending_d = true;
                 self.status = "Press d again to delete selected operation".into();
             }
-            KeyCode::Char('d') if self.anchor.is_some() => {
-                self.status = "Use :cut to cut in edit mode".into();
-            }
             KeyCode::Char('u') if self.anchor.is_none() => {
                 self.undo();
             }
@@ -805,6 +781,13 @@ impl App {
         );
         let time_field: String = time_raw.chars().take(19).collect::<String>();
         let time_field = format!("{time_field:<19}");
+        let frame_duration_secs = self.frame_duration.as_secs_f64().max(0.0001);
+        let current_frame = (shown_cursor.as_secs_f64() / frame_duration_secs).round() as u64;
+        let total_frames = (self.source_duration.as_secs_f64() / frame_duration_secs).round() as u64;
+        let frame_field = format!(
+            "Frame {current_frame:>width$} / {total_frames}",
+            width = total_frames.to_string().len()
+        );
         let selection_field = self.anchor.map(|anchor| {
             let (start, end) = (anchor.min(self.cursor), anchor.max(self.cursor));
             format!(
@@ -816,9 +799,9 @@ impl App {
             )
         });
         let status_text = if let Some(selection) = selection_field {
-            format!(" {mode_field} \u{2502} {time_field} \u{2502} {selection}")
+            format!(" {mode_field} \u{2502} {time_field} \u{2502} {frame_field} \u{2502} {selection}")
         } else {
-            format!(" {mode_field} \u{2502} {time_field}")
+            format!(" {mode_field} \u{2502} {time_field} \u{2502} {frame_field}")
         };
         let status_padded = pad_line(&status_text, cols as usize);
         buffer.push_str(&format!(
@@ -1418,26 +1401,6 @@ fn format_bitrate(bitrate: Option<u64>) -> String {
     }
 }
 
-fn kind_slot(kind: &EditKind) -> usize {
-    match kind {
-        EditKind::Cut => 0,
-        EditKind::Speed { .. } => 1,
-        EditKind::Volume { .. } => 2,
-        EditKind::Resize { .. } => 3,
-        EditKind::Crop { .. } => 4,
-    }
-}
-
-fn kind_label(kind: &EditKind) -> &'static str {
-    match kind {
-        EditKind::Cut => "Cut",
-        EditKind::Resize { .. } => "Resize",
-        EditKind::Crop { .. } => "Crop",
-        EditKind::Speed { .. } => "Speed",
-        EditKind::Volume { .. } => "Volume",
-    }
-}
-
 fn fmt_time(duration: Duration) -> String {
     let total_secs = duration.as_secs();
     let hours = total_secs / 3600;
@@ -1645,21 +1608,21 @@ fn timeline_token(kind: &EditKind) -> String {
 
 fn operation_label(kind: &EditKind) -> &'static str {
     match kind {
-        EditKind::Cut => "CUT",
-        EditKind::Speed { .. } => "SPD",
+        EditKind::Cut           => "CUT",
+        EditKind::Speed { .. }  => "SPD",
         EditKind::Volume { .. } => "VOL",
         EditKind::Resize { .. } => "RSZ",
-        EditKind::Crop { .. } => "CRP",
+        EditKind::Crop { .. }   => "CRP",
     }
 }
 
 fn operation_symbol(kind: &EditKind) -> &'static str {
     match kind {
-        EditKind::Cut => "x",
-        EditKind::Speed { .. } => "\u{00bb}",
+        EditKind::Cut           => "x",
+        EditKind::Speed { .. }  => "\u{00bb}",
         EditKind::Volume { .. } => "\u{266a}",
         EditKind::Resize { .. } => "\u{2194}",
-        EditKind::Crop { .. } => "\u{25a3}",
+        EditKind::Crop { .. }   => "\u{25a3}",
     }
 }
 
